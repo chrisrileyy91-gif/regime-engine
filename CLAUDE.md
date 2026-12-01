@@ -18,7 +18,7 @@ records a day later.
 | Input | Record (newest wins) | Confirming check | Veto-only check |
 |---|---|---|---|
 | 10Y | Cboe TNX (history, else the daily CSV, + delayed quote; close final 15:00 ET) | Yahoo ^TNX ±0.02 | Treasury par 10Y ±0.10 |
-| 3M bill | U.S. Treasury par 3M (posts in the evening) | — | Cboe IRX → bond-equivalent ±0.15 |
+| 3M bill | U.S. Treasury par 3M (posts in the evening; per-year CSV, else the same record from Treasury's XML feed month by month) | — | Cboe IRX → bond-equivalent ±0.15 |
 | VIX | Cboe VIX (close final 16:15 ET) | Yahoo ^VIX ±1% | — |
 | EFFR | NY Fed (checked against its own target range) | — | — |
 | SOXX, IGV | Alpaca consolidated tape (SIP) | Yahoo ±0.3% | — |
@@ -65,6 +65,14 @@ delayed quote also answered 403 from GitHub's runners (it answered from another 
 UA. Cboe requests now carry browser headers (`CBOE_HEADERS`: Chrome UA, Referer/Origin www.cboe.com).
 A call input whose official value is a finished US session behind its confirming copy now makes the
 run DEGRADED ("A session behind: ...") so Pheme alerts; that day the page said OK on stale numbers.
+
+Treasury (Dec 1, 2026): the 16:40 run lost the whole par curve (3M, 2Y, 6M, 1Y, the 10Y veto)
+because the 2025 CSV answered 404 once and the years were all-or-nothing. Each year now stands on
+its own: the CSV, else the XML feed (`TREASURY_XML_URL`, one request per month, the same values —
+Nov 30 matched on every maturity read). An XML year needs every month or it fails whole, since a
+missing month would read downstream as a bond-market holiday. 404s from Treasury are retried. The
+3M bill has no other record (Cboe IRX is a different basis; Claude fill needs a Yahoo copy, which
+the 3M has none of), so these two paths are its only redundancy.
 
 ## Last resort: Claude web search (`app/claude_fill.py`)
 Runs only when an input's record is MISSING/UNCONFIRMED or a session behind, AND Yahoo has a

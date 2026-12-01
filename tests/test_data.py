@@ -330,7 +330,7 @@ async def test_treasury_one_year_failing_keeps_the_other(monkeypatch) -> None:
     year = data.datetime.now(data.timezone.utc).year
 
     def answer(request: httpx.Request) -> httpx.Response:
-        if f"/{year - 1}/" in request.url.path:
+        if f"/{year - 1}/" in request.url.path or "/pages/xml" in request.url.path:  # both paths down
             return httpx.Response(404)
         return httpx.Response(200, text=TREASURY_CSV)
 
@@ -338,7 +338,93 @@ async def test_treasury_one_year_failing_keeps_the_other(monkeypatch) -> None:
     async with httpx.AsyncClient() as client:
         results = {r.key: r for r in await data.fetch_treasury(client)}
     assert results["t3m@treasury"].ok and results["y10@treasury"].ok
-    assert any(str(year - 1) in d and "404" in d for d in results["t3m@treasury"].details)
+    assert any(str(year - 1) in d and "unavailable" in d and "404" in d for d in results["t3m@treasury"].details)
+
+
+def _treasury_xml(*rows: tuple[str, float, float, float]) -> str:
+    """Atom/OData shape of Treasury's XML feed (Dec 2026): (date, 3M, 2Y, 10Y) per entry."""
+    entries = "".join(
+        f"""<entry><id>x</id><title type="text"></title><content type="application/xml"><m:properties>
+        <d:Id m:type="Edm.Int32">{i}</d:Id>
+        <d:NEW_DATE m:type="Edm.DateTime">{d}T00:00:00</d:NEW_DATE>
+        <d:BC_1MONTH m:type="Edm.Double">9.99</d:BC_1MONTH>
+        <d:BC_3MONTH m:type="Edm.Double">{m3}</d:BC_3MONTH>
+        <d:BC_2YEAR m:type="Edm.Double">{y2}</d:BC_2YEAR>
+        <d:BC_10YEAR m:type="Edm.Double">{y10}</d:BC_10YEAR>
+        <d:BC_30YEARDISPLAY m:type="Edm.Double">9.99</d:BC_30YEARDISPLAY>
+        </m:properties></content></entry>"""
+        for i, (d, m3, y2, y10) in enumerate(rows)
+    )
+    return (
+        '<?xml version="1.0" encoding="utf-8" standalone="yes"?>'
+        '<feed xml:base="https://home.treasury.gov/" xmlns="http://www.w3.org/2005/Atom" '
+        'xmlns:d="http://schemas.microsoft.com/ado/2007/08/dataservices" '
+        'xmlns:m="http://schemas.microsoft.com/ado/2007/08/dataservices/metadata">'
+        f"<title>DailyTreasuryYieldCurveRateData</title>{entries}</feed>"
+    )
+
+
+def test_treasury_xml_reads_the_same_record_as_the_csv() -> None:
+    xml = _treasury_xml(
+        ("2026-10-09", 4.25, 4.80, 5.24), ("2026-10-08", 4.23, 4.75, 5.22), ("2026-10-07", 4.22, 4.77, 5.28)
+    )
+    from_xml = data.parse_treasury_frames([data.parse_treasury_xml(xml)])
+    from_csv = parse_treasury_csv([TREASURY_CSV])
+    for key in ("t3m@treasury", "y2@treasury", "y10@treasury"):
+        pd.testing.assert_series_equal(from_xml[key], from_csv[key])
+
+
+def test_treasury_xml_month_with_no_sessions_is_empty_not_an_error() -> None:
+    assert data.parse_treasury_xml(_treasury_xml()).empty
+    with pytest.raises(data.DataError):
+        data.parse_treasury_xml("<html>Not Found</html>")
+
+
+@respx.mock
+async def test_treasury_csv_down_falls_back_to_xml(monkeypatch) -> None:
+    monkeypatch.setattr(data, "HTTP_BACKOFF_SECONDS", (0.0,))
+    now = data.datetime.now(data.timezone.utc)
+    months: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if "/pages/xml" not in request.url.path:
+            return httpx.Response(404)
+        ym = request.url.params["field_tdr_date_value_month"]
+        months.append(ym)
+        return httpx.Response(200, text=_treasury_xml((f"{ym[:4]}-{ym[4:]}-15", 4.3, 4.7, 4.9)))
+
+    respx.get(url__startswith="https://home.treasury.gov/").mock(side_effect=answer)
+    async with httpx.AsyncClient() as client:
+        results = {r.key: r for r in await data.fetch_treasury(client)}
+    t3m = results["t3m@treasury"]
+    assert t3m.ok and t3m.source == "treasury"  # same record, so still official
+    assert len(t3m.series) == 12 + now.month  # every month of last year and this year so far
+    assert len(months) == 12 + now.month and f"{now.year}{now.month + 1:02d}" not in months
+    assert any("XML feed" in d for d in t3m.details)
+
+
+@respx.mock
+async def test_treasury_xml_year_with_a_missing_month_fails_whole(monkeypatch) -> None:
+    """A dropped month would read as a bond-market holiday downstream, so the year fails instead."""
+    monkeypatch.setattr(data, "HTTP_BACKOFF_SECONDS", (0.0,))
+    year = data.datetime.now(data.timezone.utc).year
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if "/pages/xml" in path:
+            ym = request.url.params["field_tdr_date_value_month"]
+            if ym == f"{year - 1}06":
+                return httpx.Response(500)
+            return httpx.Response(200, text=_treasury_xml((f"{ym[:4]}-{ym[4:]}-15", 4.3, 4.7, 4.9)))
+        if f"/{year - 1}/" in path:
+            return httpx.Response(404)
+        return httpx.Response(200, text=TREASURY_CSV)
+
+    respx.get(url__startswith="https://home.treasury.gov/").mock(side_effect=answer)
+    async with httpx.AsyncClient() as client:
+        t3m = {r.key: r for r in await data.fetch_treasury(client)}["t3m@treasury"]
+    assert t3m.ok and len(t3m.series) == 3  # this year's CSV only; no partial 2025
+    assert any(f"{year - 1} unavailable" in d for d in t3m.details)
 
 
 @respx.mock

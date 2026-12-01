@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import io
 import os
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -56,6 +57,8 @@ from app.config import (
     SPLIT_LOOKBACK_DAYS,
     TALLY_TICKERS,
     TREASURY_CSV_URL,
+    TREASURY_XML_CONCURRENCY,
+    TREASURY_XML_URL,
     US_SESSION_DONE_NY,
     USER_AGENT,
     YAHOO_HOSTS,
@@ -247,9 +250,52 @@ TREASURY_COLUMNS = (
 
 
 def parse_treasury_csv(texts: list[str]) -> dict[str, pd.Series]:
-    frames = [pd.read_csv(io.StringIO(t)) for t in texts if t.strip()]
+    return parse_treasury_frames([pd.read_csv(io.StringIO(t)) for t in texts if t.strip()])
+
+
+# XML feed property -> the CSV column it carries (same record, same values).
+TREASURY_XML_FIELDS = {
+    "NEW_DATE": "Date",
+    "BC_3MONTH": "3 Mo",
+    "BC_6MONTH": "6 Mo",
+    "BC_1YEAR": "1 Yr",
+    "BC_2YEAR": "2 Yr",
+    "BC_10YEAR": "10 Yr",
+}
+
+
+def parse_treasury_xml(text: str) -> pd.DataFrame:
+    """One month of Treasury's XML feed as a frame shaped like the CSV ("Date" as MM/DD/YYYY).
+
+    A month with no sessions yet (the 1st, before the evening post) is an empty frame, not an error.
+    """
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        raise DataError(f"Treasury XML did not parse: {exc}") from exc
+    if root.tag.rsplit("}", 1)[-1] != "feed":
+        raise DataError(f"Treasury XML root is {root.tag!r}, not an Atom feed")
+    rows = []
+    for props in root.iter():
+        if props.tag.rsplit("}", 1)[-1] != "properties":
+            continue
+        row: dict[str, str | None] = {}
+        for child in props:
+            name = child.tag.rsplit("}", 1)[-1]
+            if name in TREASURY_XML_FIELDS:
+                row[TREASURY_XML_FIELDS[name]] = (child.text or "").strip() or None
+        if not row.get("Date"):
+            raise DataError("Treasury XML entry without NEW_DATE")
+        row["Date"] = pd.Timestamp(str(row["Date"])[:10]).strftime("%m/%d/%Y")
+        rows.append(row)
+    present = [c for c in TREASURY_XML_FIELDS.values() if any(c in r for r in rows)]
+    return pd.DataFrame(rows, columns=present or ["Date"])
+
+
+def parse_treasury_frames(frames: list[pd.DataFrame]) -> dict[str, pd.Series]:
+    frames = [f for f in frames if not f.empty]
     if not frames:
-        raise DataError("Treasury returned no CSV")
+        raise DataError("Treasury returned no rows")
     frame = pd.concat(frames, ignore_index=True)
     for column in ("Date", "10 Yr", "3 Mo"):
         if column not in frame.columns:
@@ -260,6 +306,8 @@ def parse_treasury_csv(texts: list[str]) -> dict[str, pd.Series]:
         if column not in frame.columns:  # 6M/1Y/2Y are extras; their absence must not break the 10Y/3M
             continue
         values = pd.to_numeric(frame[column], errors="coerce").to_numpy(dtype=float)
+        if column not in ("10 Yr", "3 Mo") and np.isnan(values).all():
+            continue  # an extra with no values is absent, not a reason to drop the 10Y/3M
         out[key] = _clean(pd.Series(values, index=index))
     return out
 
@@ -363,33 +411,62 @@ async def fetch_yahoo(client: httpx.AsyncClient, key: str, symbol: str) -> Fetch
     return FetchResult(key, symbol, "yahoo", None, "; ".join(errors))
 
 
-async def fetch_treasury(client: httpx.AsyncClient) -> list[FetchResult]:
-    """Treasury par curve, one CSV per calendar year, each year fetched on its own.
+async def _treasury_year_xml(client: httpx.AsyncClient, year: int, now: datetime) -> pd.DataFrame:
+    """A whole year from the XML feed, month by month. Every month must answer or the year fails:
+    a missing month would read downstream as a bond-market holiday (no 2Y move), not a gap."""
+    last_month = now.month if year == now.year else 12
+    semaphore = asyncio.Semaphore(TREASURY_XML_CONCURRENCY)
 
-    Dec 1, 2026 (16:40): the 2025 file answered 404 once (it answered again minutes later) and,
+    async def month(m: int) -> pd.DataFrame:
+        params = {"data": "daily_treasury_yield_curve", "field_tdr_date_value_month": f"{year}{m:02d}"}
+        async with semaphore:
+            response = await get_with_retry(client, TREASURY_XML_URL, params=params, retry_status=TREASURY_RETRY_STATUS)
+        return parse_treasury_xml(response.text)
+
+    frames = await asyncio.gather(*(month(m) for m in range(1, last_month + 1)))
+    return pd.concat(frames, ignore_index=True)
+
+
+async def fetch_treasury(client: httpx.AsyncClient) -> list[FetchResult]:
+    """Treasury par curve, one calendar year at a time, each year on its own: the CSV, else the
+    same record from the XML feed.
+
+    Dec 1, 2026 (16:40): the 2025 CSV answered 404 once (it answered again minutes later) and,
     because the years were all-or-nothing, the 2026 file was thrown away with it: the 3M bill,
-    whose only record is Treasury, went unavailable. Now a failed year is noted and the others
-    still count; the stale-date check in verify.py catches a run left with only an old year.
-    Treasury's 404s are transient, so they are retried like a 5xx.
+    whose only record is Treasury, went unavailable along with the 2Y/6M/1Y. Now a failed CSV
+    year falls back to the XML feed; a year neither path serves is noted and the others still
+    count (verify.py's stale-date check catches a run left with only an old year). Treasury's
+    404s are transient, so they are retried like a 5xx.
     """
-    year = datetime.now(timezone.utc).year
-    texts: list[str] = []
+    now = datetime.now(timezone.utc)
+    frames: list[pd.DataFrame] = []
+    details: list[str] = []
     failed: list[str] = []
-    for y in range(year - HISTORY_YEARS + 1, year + 1):
+    for y in range(now.year - HISTORY_YEARS + 1, now.year + 1):
         params = {"type": "daily_treasury_yield_curve", "field_tdr_date_value": str(y), "_format": "csv"}
         try:
             response = await get_with_retry(
                 client, TREASURY_CSV_URL.format(year=y), params=params, retry_status=TREASURY_RETRY_STATUS
             )
-            texts.append(response.text)
-        except Exception as exc:
-            failed.append(f"{y}: {_error(exc)}")
+            if response.text.strip():
+                frame = pd.read_csv(io.StringIO(response.text))
+                if not {"Date", "3 Mo", "10 Yr"} <= set(frame.columns):  # an error page served as 200
+                    raise DataError(f"CSV has no par-curve columns ({list(frame.columns)[:3]})")
+                frames.append(frame)
+            continue
+        except Exception as csv_exc:
+            csv_error = _error(csv_exc)
+        try:
+            frames.append(await _treasury_year_xml(client, y, now))
+            details.append(f"{y} from Treasury's XML feed (CSV: {csv_error})")
+        except Exception as xml_exc:
+            failed.append(f"{y}: CSV: {csv_error}; XML: {_error(xml_exc)}")
     try:
-        parsed = parse_treasury_csv(texts)
+        parsed = parse_treasury_frames(frames)
     except Exception as exc:
         reason = "; ".join(failed) if failed else _error(exc)
         return [FetchResult(k, k.split("@")[0].upper(), "treasury", None, reason) for k, _ in TREASURY_COLUMNS]
-    details = [f"{y.split(':')[0]} file unavailable ({y.split(': ', 1)[1]})" for y in failed]
+    details += [f"{f.split(':')[0]} unavailable ({f.split(': ', 1)[1]})" for f in failed]
     return [FetchResult(k, k.split("@")[0].upper(), "treasury", s, details=list(details)) for k, s in parsed.items()]
 
 

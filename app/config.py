@@ -105,6 +105,11 @@ CBOE_HEADERS = {
 TREASURY_CSV_URL = (
     "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/{year}/all"
 )
+# The same par curve as an OData/Atom XML feed: the backup path for a year whose CSV fails. It
+# answers one month per request (field_tdr_date_value_month=YYYYMM; the whole-year query failed,
+# Dec 1, 2026). Nov 30, 2026 matched the CSV on every maturity read (3M 4.32, 10Y 4.93).
+TREASURY_XML_URL = "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml"
+TREASURY_XML_CONCURRENCY = 4
 NYFED_EFFR_URL = "https://markets.newyorkfed.org/api/rates/unsecured/effr/last/60.json"
 ALPACA_BARS_URL = "https://data.alpaca.markets/v2/stocks/bars"
 ALPACA_SIP_MIN_AGE_MINUTES = 16  # free plan: SIP queries must end >= 15 minutes ago

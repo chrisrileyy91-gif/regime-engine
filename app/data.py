@@ -63,7 +63,8 @@ from app.config import (
 )
 
 NY = ZoneInfo("America/New_York")
-RETRY_STATUS = {429, 500, 502, 503, 504}
+RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+TREASURY_RETRY_STATUS = RETRY_STATUS | {404}  # home.treasury.gov 404s transiently (Dec 1, 2026)
 KrxCache = dict[str, dict[str, float | None]]  # input -> {YYYYMMDD: close or None (no session)}
 
 
@@ -136,13 +137,15 @@ def bill_bond_equivalent(discount_pct: float, days: int = 91) -> float:
     return 100.0 * 365.0 * d / (360.0 - days * d)
 
 
-async def get_with_retry(client: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Response:
-    """GET with retries on 429/5xx/transport errors. Raises the last error."""
+async def get_with_retry(
+    client: httpx.AsyncClient, url: str, *, retry_status: frozenset[int] | set[int] = RETRY_STATUS, **kwargs: Any
+) -> httpx.Response:
+    """GET with retries on 429/5xx/transport errors (or `retry_status`). Raises the last error."""
     last_exc: Exception | None = None
     for attempt in range(HTTP_ATTEMPTS):
         try:
             response = await client.get(url, **kwargs)
-            if response.status_code not in RETRY_STATUS:
+            if response.status_code not in retry_status:
                 response.raise_for_status()
                 return response
             last_exc = httpx.HTTPStatusError(
@@ -361,17 +364,33 @@ async def fetch_yahoo(client: httpx.AsyncClient, key: str, symbol: str) -> Fetch
 
 
 async def fetch_treasury(client: httpx.AsyncClient) -> list[FetchResult]:
+    """Treasury par curve, one CSV per calendar year, each year fetched on its own.
+
+    Dec 1, 2026 (16:40): the 2025 file answered 404 once (it answered again minutes later) and,
+    because the years were all-or-nothing, the 2026 file was thrown away with it: the 3M bill,
+    whose only record is Treasury, went unavailable. Now a failed year is noted and the others
+    still count; the stale-date check in verify.py catches a run left with only an old year.
+    Treasury's 404s are transient, so they are retried like a 5xx.
+    """
     year = datetime.now(timezone.utc).year
-    texts = []
-    try:
-        for y in range(year - HISTORY_YEARS + 1, year + 1):
-            params = {"type": "daily_treasury_yield_curve", "field_tdr_date_value": str(y), "_format": "csv"}
-            response = await get_with_retry(client, TREASURY_CSV_URL.format(year=y), params=params)
+    texts: list[str] = []
+    failed: list[str] = []
+    for y in range(year - HISTORY_YEARS + 1, year + 1):
+        params = {"type": "daily_treasury_yield_curve", "field_tdr_date_value": str(y), "_format": "csv"}
+        try:
+            response = await get_with_retry(
+                client, TREASURY_CSV_URL.format(year=y), params=params, retry_status=TREASURY_RETRY_STATUS
+            )
             texts.append(response.text)
+        except Exception as exc:
+            failed.append(f"{y}: {_error(exc)}")
+    try:
         parsed = parse_treasury_csv(texts)
-        return [FetchResult(k, k.split("@")[0].upper(), "treasury", s) for k, s in parsed.items()]
     except Exception as exc:
-        return [FetchResult(k, k.split("@")[0].upper(), "treasury", None, _error(exc)) for k, _ in TREASURY_COLUMNS]
+        reason = "; ".join(failed) if failed else _error(exc)
+        return [FetchResult(k, k.split("@")[0].upper(), "treasury", None, reason) for k, _ in TREASURY_COLUMNS]
+    details = [f"{y.split(':')[0]} file unavailable ({y.split(': ', 1)[1]})" for y in failed]
+    return [FetchResult(k, k.split("@")[0].upper(), "treasury", s, details=list(details)) for k, s in parsed.items()]
 
 
 async def _cboe_daily(

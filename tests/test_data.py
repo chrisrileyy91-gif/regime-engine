@@ -308,7 +308,8 @@ def test_krx_candidate_dates_skip_weekends() -> None:
 
 
 @respx.mock
-async def test_treasury_failure_reports_every_key() -> None:
+async def test_treasury_failure_reports_every_key(monkeypatch) -> None:
+    monkeypatch.setattr(data, "HTTP_BACKOFF_SECONDS", (0.0,))
     respx.get(url__startswith="https://home.treasury.gov/").mock(return_value=httpx.Response(404))
     async with httpx.AsyncClient() as client:
         results = await data.fetch_treasury(client)
@@ -320,6 +321,40 @@ async def test_treasury_failure_reports_every_key() -> None:
         "y6m@treasury",
     ]
     assert not any(r.ok for r in results)
+
+
+@respx.mock
+async def test_treasury_one_year_failing_keeps_the_other(monkeypatch) -> None:
+    """Dec 1, 2026: the 2025 file 404'd and took the 2026 file (and the 3M bill) down with it."""
+    monkeypatch.setattr(data, "HTTP_BACKOFF_SECONDS", (0.0,))
+    year = data.datetime.now(data.timezone.utc).year
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if f"/{year - 1}/" in request.url.path:
+            return httpx.Response(404)
+        return httpx.Response(200, text=TREASURY_CSV)
+
+    respx.get(url__startswith="https://home.treasury.gov/").mock(side_effect=answer)
+    async with httpx.AsyncClient() as client:
+        results = {r.key: r for r in await data.fetch_treasury(client)}
+    assert results["t3m@treasury"].ok and results["y10@treasury"].ok
+    assert any(str(year - 1) in d and "404" in d for d in results["t3m@treasury"].details)
+
+
+@respx.mock
+async def test_treasury_transient_404_is_retried(monkeypatch) -> None:
+    monkeypatch.setattr(data, "HTTP_BACKOFF_SECONDS", (0.0,))
+    calls: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(404) if calls.count(request.url.path) == 1 else httpx.Response(200, text=TREASURY_CSV)
+
+    respx.get(url__startswith="https://home.treasury.gov/").mock(side_effect=answer)
+    async with httpx.AsyncClient() as client:
+        results = await data.fetch_treasury(client)
+    assert all(r.ok for r in results if r.key in ("t3m@treasury", "y10@treasury"))
+    assert not any(r.details for r in results)
 
 
 def test_unfinished_us_session_bar_is_dropped() -> None:

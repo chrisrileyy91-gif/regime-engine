@@ -224,6 +224,80 @@ def test_alert_lists_warnings_when_degraded(tmp_path: Path, calm_market: dict[st
     assert "SOXX close unavailable" in message
 
 
+def _run_alert(
+    tmp_path: Path, payload: dict | None, state: dict | None, history: list | None = None
+) -> tuple[int, dict]:
+    site = tmp_path / "site"
+    site.mkdir(exist_ok=True)
+    regime = site / "regime.json"
+    if payload is not None:
+        regime.write_text(json.dumps(payload))
+    if history is not None:
+        (site / "history.json").write_text(json.dumps(history))
+    state_path = tmp_path / "state" / "pheme_state.json"
+    if state is not None:
+        state_path.parent.mkdir(exist_ok=True)
+        state_path.write_text(json.dumps(state))
+    code = alert.main([str(regime), str(state_path)])
+    return code, json.loads(state_path.read_text())
+
+
+def test_alert_posts_once_when_clean_again(
+    tmp_path: Path,
+    calm_market: dict[str, FetchResult],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Dec 2, 2026: after the Treasury fix the channel's last word was still DEGRADED."""
+    monkeypatch.delenv("DISCORD_PHEME_WEBHOOK", raising=False)
+    clean = json.loads(resolve_status(calm_market, None, tmp_path).model_dump_json())
+    _, state = _run_alert(tmp_path, clean, {"status": "DEGRADED", "since": "Dec 1, 4:41 PM ET"})
+    out = capsys.readouterr().out
+    assert "back to clean" in out and "Was DEGRADED since Dec 1, 4:41 PM ET" in out
+    assert state["status"] == "OK"
+    _run_alert(tmp_path, clean, None)  # the next clean read: silent again
+    assert "nothing to post" in capsys.readouterr().out
+
+
+def test_alert_degraded_keeps_its_start_time(
+    tmp_path: Path, calm_market: dict[str, FetchResult], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("DISCORD_PHEME_WEBHOOK", raising=False)
+    calm_market["soxx@alpaca"] = FetchResult("soxx@alpaca", "SOXX", "alpaca", None, "HTTPStatusError: 403")
+    bad = json.loads(resolve_status(calm_market, None, tmp_path).model_dump_json())
+    _, first = _run_alert(tmp_path, bad, {"status": "OK", "since": None})
+    assert first["status"] == "DEGRADED" and first["since"]
+    _, second = _run_alert(tmp_path, bad, None)
+    assert second == first
+
+
+def test_alert_failed_run_then_clean_posts_recovery(
+    tmp_path: Path,
+    calm_market: dict[str, FetchResult],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("DISCORD_PHEME_WEBHOOK", raising=False)
+    _, state = _run_alert(tmp_path, None, {"status": "OK", "since": None})
+    assert state["status"] == "FAILED"
+    clean = json.loads(resolve_status(calm_market, None, tmp_path).model_dump_json())
+    _run_alert(tmp_path, clean, None)
+    assert "Was FAILED" in capsys.readouterr().out
+
+
+def test_alert_without_state_falls_back_to_history(
+    tmp_path: Path,
+    calm_market: dict[str, FetchResult],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("DISCORD_PHEME_WEBHOOK", raising=False)
+    clean = json.loads(resolve_status(calm_market, None, tmp_path).model_dump_json())
+    history = [{"as_of": "2026-12-01T21:41:00Z", "data_quality": "DEGRADED"}, {"as_of": "now", "data_quality": "OK"}]
+    _run_alert(tmp_path, clean, None, history)
+    assert "back to clean" in capsys.readouterr().out
+
+
 def test_alert_on_missing_read() -> None:
     assert "FAILED" in (alert.build_message(None, "Regime (morning)") or "")
 

@@ -117,14 +117,17 @@ cached; quarters; phases; catalysts) → `service.py` (payload) → `snapshot.py
   deliberately, with a test run, not by surprise.
 - State on the `snapshots` release: `regime.json`, `history.json`, `krx_cache.json`,
   `claude_usage.json`, `sec_cache.json` (filings, refreshed at most every 20h), `claude_fills.json`,
-  `news_cache.json`.
+  `news_cache.json`, `pheme_state.json`.
   Never in
   git. A failed download of an existing asset must stop the run.
 - Secrets: `APCA_API_KEY_ID`, `APCA_API_SECRET_KEY`, `ANTHROPIC_API_KEY`, `DISCORD_PHEME_WEBHOOK`,
   `SEC_USER_AGENT` ("regime-engine <contact email>"; SEC refuses anonymous clients); optional
   `EODHD_API_KEY`, `KRX_API_KEY`. Never put a personal email in the repo (it is public). EODHD takes its key in the URL, so every error string passes through
   `data.redact()` before it can be published. Never bypass it.
-- Pheme alerts when data quality is DEGRADED/STALE or no read was produced. Silent when clean.
+- Pheme alerts when data quality is DEGRADED/STALE or no read was produced, and posts one "back to
+  clean" line on the first OK read after any of those (what it last reported, and since when, is
+  `pheme_state.json` on the snapshots release; without it the previous history row stands in).
+  Otherwise silent. Added Dec 2, 2026: after the Treasury fix the channel's last word stayed DEGRADED.
 - The clock skips NYSE full-day closures (its `market_calendar.py`). `app/market_calendar.py` is a
   copy (tests pin 2026–2028 to the clock's output); an unscheduled closure goes in both files'
   `EXTRA_CLOSED` the same day. `app/schedule.py` writes `schedule` into regime.json at publish time

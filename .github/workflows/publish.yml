@@ -64,7 +64,7 @@ jobs:
             # The release exists, so a failed download must stop the run rather than
             # publish over the stored history with an empty one.
             assets=$(gh release view "$RELEASE" --json assets -q '.assets[].name')
-            for f in regime.json history.json krx_cache.json claude_usage.json sec_cache.json claude_fills.json news_cache.json; do
+            for f in regime.json history.json krx_cache.json claude_usage.json sec_cache.json claude_fills.json news_cache.json pheme_state.json; do
               if grep -qx "$f" <<< "$assets"; then
                 gh release download "$RELEASE" --pattern "$f" --dir state --clobber
               fi
@@ -94,16 +94,25 @@ jobs:
             state/claude_usage.json state/sec_cache.json state/claude_fills.json \
             state/news_cache.json --clobber
 
-      - name: Alert Pheme if the read is degraded, stale or missing
+      - name: Alert Pheme if the read is degraded, stale or missing (or clean again after that)
         if: always()
         env:
           DISCORD_PHEME_WEBHOOK: ${{ secrets.DISCORD_PHEME_WEBHOOK }}
           RUN_CONTEXT: ${{ github.workflow }}
         run: |
           if [ "${{ steps.engine.outcome }}" = "success" ]; then
-            python -m app.alert site/regime.json
+            python -m app.alert site/regime.json state/pheme_state.json
           else
-            python -m app.alert /nonexistent.json
+            python -m app.alert /nonexistent.json state/pheme_state.json
+          fi
+
+      - name: Save what Pheme last reported
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f state/pheme_state.json ]; then
+            gh release upload "$RELEASE" state/pheme_state.json --clobber
           fi
 
       - name: Run summary

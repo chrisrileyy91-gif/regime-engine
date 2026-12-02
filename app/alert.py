@@ -1,9 +1,12 @@
-"""Post a Pheme line to Discord when a publish run is not clean.
+"""Post a Pheme line to Discord when a publish run is not clean, and once when it is clean again.
 
-    python -m app.alert site/regime.json
+    python -m app.alert site/regime.json [state/pheme_state.json]
 
-Silent when the read is OK. Posts when data quality is DEGRADED or STALE, or when the
-run produced no regime.json at all. Same conventions as meridian-clock's pheme.py:
+Posts when data quality is DEGRADED or STALE, or when the run produced no regime.json at all.
+Posts one "back to clean" line on the first OK read after any of those (Dec 2, 2026: the channel's
+last word on the Treasury outage stayed "DEGRADED" after the fix, because a clean read was silent).
+Otherwise silent. The last status Pheme reported lives in pheme_state.json on the snapshots release;
+without it (first run) the previous history row stands in. Same conventions as meridian-clock's pheme.py:
 discord.com only, Mozilla User-Agent (urllib's default UA gets HTTP 403), never log the URL.
 Unset DISCORD_PHEME_WEBHOOK: prints "Pheme silent: no webhook" and exits 0.
 """
@@ -14,11 +17,39 @@ import json
 import os
 import sys
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 PAGE_URL = "https://chrisrileyy91-gif.github.io/regime-engine/"
 MAX_LINES = 8
+
+
+NOT_CLEAN = ("DEGRADED", "STALE", "FAILED")
+
+
+def status_of(payload: dict[str, Any] | None) -> str:
+    if payload is None:
+        return "FAILED"
+    return str((payload.get("data_quality") or {}).get("status", "OK"))
+
+
+def previous_status(state_path: Path | None, history_path: Path) -> tuple[str | None, str | None]:
+    """(status, since) Pheme last reported. Falls back to the history row before this run's."""
+    saved = _read(state_path) if state_path else None
+    if isinstance(saved, dict) and saved.get("status"):
+        return str(saved["status"]), saved.get("since")
+    rows = _read(history_path)
+    if isinstance(rows, list) and len(rows) >= 2 and isinstance(rows[-2], dict):
+        return rows[-2].get("data_quality"), rows[-2].get("as_of")
+    return None, None
+
+
+def recovery_message(payload: dict[str, Any], run_context: str, was: str, since: str | None) -> str:
+    summary = (payload.get("data_quality") or {}).get("summary", "")
+    when = f" since {since}" if since else ""
+    return f"Regime read back to clean ({run_context}): {summary} Was {was}{when}.\n{PAGE_URL}"
 
 
 def build_message(payload: dict[str, Any] | None, run_context: str) -> str | None:
@@ -52,15 +83,31 @@ def post(webhook: str, content: str) -> None:
             raise RuntimeError(f"Discord returned HTTP {response.status}")
 
 
+def _read(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     path = Path(args[0]) if args else Path("site/regime.json")
+    state_path = Path(args[1]) if len(args) > 1 else None
     run_context = os.environ.get("RUN_CONTEXT", "manual run")
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
-    except (OSError, json.JSONDecodeError):
+    payload = _read(path)
+    if not isinstance(payload, dict):
         payload = None
+    status = status_of(payload)
+    was, since = previous_status(state_path, path.parent / "history.json")
     message = build_message(payload, run_context)
+    if message is None and payload is not None and was in NOT_CLEAN:
+        message = recovery_message(payload, run_context, was, since)
+    if state_path is not None:  # what Pheme has now reported; `since` = when this status began
+        now = datetime.now(ZoneInfo("America/New_York"))
+        keep_since = since if status == was else f"{now:%b} {now.day}, {now:%I:%M %p} ET".replace(" 0", " ")
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps({"status": status, "since": keep_since}), encoding="utf-8")
     if message is None:
         print("Pheme: read is clean, nothing to post")
         return 0

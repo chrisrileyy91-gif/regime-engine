@@ -73,6 +73,12 @@ Nov 30 matched on every maturity read). An XML year needs every month or it fail
 missing month would read downstream as a bond-market holiday. 404s from Treasury are retried. The
 3M bill has no other record (Cboe IRX is a different basis; Claude fill needs a Yahoo copy, which
 the 3M has none of), so these two paths are its only redundancy.
+Later that evening every home.treasury.gov request from GitHub's runners answered 404 (both years,
+CSV and XML, browser headers too) while the same URLs answered from other networks; the 06:00 run
+had read the curve. Treasury publishes this curve nowhere else. Years are read newest first, the XML
+asks for the newest month before the rest, and when a year's CSV and XML are both refused (403/404)
+the older year is not requested: a refused run makes 6 requests, not ~80. If the refusal persists,
+the fix is fetching Treasury from another network, not another source.
 
 ## Last resort: Claude web search (`app/claude_fill.py`)
 Runs only when an input's record is MISSING/UNCONFIRMED or a session behind, AND Yahoo has a

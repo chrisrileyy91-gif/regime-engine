@@ -412,9 +412,17 @@ async def fetch_yahoo(client: httpx.AsyncClient, key: str, symbol: str) -> Fetch
     return FetchResult(key, symbol, "yahoo", None, "; ".join(errors))
 
 
+def _refused(exc: BaseException) -> bool:
+    """403/404 after retries: the host turning us away, not a passing fault."""
+    return isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (403, 404)
+
+
 async def _treasury_year_xml(client: httpx.AsyncClient, year: int, now: datetime) -> pd.DataFrame:
     """A whole year from the XML feed, month by month. Every month must answer or the year fails:
-    a missing month would read downstream as a bond-market holiday (no 2Y move), not a gap."""
+    a missing month would read downstream as a bond-market holiday (no 2Y move), not a gap.
+
+    The newest month goes first, alone: if it fails, the other months are not requested.
+    """
     last_month = now.month if year == now.year else 12
     semaphore = asyncio.Semaphore(TREASURY_XML_CONCURRENCY)
 
@@ -426,26 +434,33 @@ async def _treasury_year_xml(client: httpx.AsyncClient, year: int, now: datetime
             )
         return parse_treasury_xml(response.text)
 
-    frames = await asyncio.gather(*(month(m) for m in range(1, last_month + 1)))
-    return pd.concat(frames, ignore_index=True)
+    newest = await month(last_month)
+    rest = await asyncio.gather(*(month(m) for m in range(1, last_month)))
+    return pd.concat([*rest, newest], ignore_index=True)
 
 
 async def fetch_treasury(client: httpx.AsyncClient) -> list[FetchResult]:
-    """Treasury par curve, one calendar year at a time, each year on its own: the CSV, else the
-    same record from the XML feed.
+    """Treasury par curve, one calendar year at a time (newest first), each year on its own: the
+    CSV, else the same record from the XML feed.
 
-    Dec 1, 2026 (16:40): the 2025 CSV answered 404 once (it answered again minutes later) and,
-    because the years were all-or-nothing, the 2026 file was thrown away with it: the 3M bill,
-    whose only record is Treasury, went unavailable along with the 2Y/6M/1Y. Now a failed CSV
-    year falls back to the XML feed; a year neither path serves is noted and the others still
-    count (verify.py's stale-date check catches a run left with only an old year). Treasury's
-    404s are transient, so they are retried like a 5xx.
+    Dec 1, 2026 (16:40): the 2025 CSV answered 404 and, because the years were all-or-nothing, the
+    2026 file was thrown away with it: the 3M bill, whose only record is Treasury, went unavailable
+    along with the 2Y/6M/1Y. Now a failed CSV year falls back to the XML feed; a year neither path
+    serves is noted and the others still count (verify.py's stale-date check catches a run left with
+    only an old year). Treasury's 404s are retried like a 5xx.
+    The same evening every request from GitHub's runners answered 404 (a refusal, not a fault). When
+    a year's CSV and XML are both refused, the remaining years are not requested: a refused run makes
+    a handful of requests instead of ~80, which would only prolong a rate-based block.
     """
     now = datetime.now(timezone.utc)
     frames: list[pd.DataFrame] = []
     details: list[str] = []
     failed: list[str] = []
-    for y in range(now.year - HISTORY_YEARS + 1, now.year + 1):
+    refused = False
+    for y in range(now.year, now.year - HISTORY_YEARS, -1):
+        if refused:
+            failed.append(f"{y}: not requested (Treasury refused every request this run)")
+            continue
         params = {"type": "daily_treasury_yield_curve", "field_tdr_date_value": str(y), "_format": "csv"}
         try:
             response = await get_with_retry(
@@ -461,13 +476,14 @@ async def fetch_treasury(client: httpx.AsyncClient) -> list[FetchResult]:
                     raise DataError(f"CSV has no par-curve columns ({list(frame.columns)[:3]})")
                 frames.append(frame)
             continue
-        except Exception as csv_exc:
-            csv_error = _error(csv_exc)
+        except Exception as exc:
+            csv_exc: Exception = exc
         try:
             frames.append(await _treasury_year_xml(client, y, now))
-            details.append(f"{y} from Treasury's XML feed (CSV: {csv_error})")
+            details.append(f"{y} from Treasury's XML feed (CSV: {_error(csv_exc)})")
         except Exception as xml_exc:
-            failed.append(f"{y}: CSV: {csv_error}; XML: {_error(xml_exc)}")
+            failed.append(f"{y}: CSV: {_error(csv_exc)}; XML: {_error(xml_exc)}")
+            refused = _refused(csv_exc) and _refused(xml_exc)
     try:
         parsed = parse_treasury_frames(frames)
     except Exception as exc:

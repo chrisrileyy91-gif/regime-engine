@@ -102,23 +102,22 @@ CBOE_HEADERS = {
     "Referer": "https://www.cboe.com/",
     "Origin": "https://www.cboe.com",
 }
-TREASURY_CSV_URL = (
-    "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/{year}/all"
-)
-# Browser headers for Treasury, as for Cboe. Dec 1, 2026: from 16:40 every home.treasury.gov request
-# from GitHub's runners (both years, CSV and XML) answered 404 with our UA, while the same URLs
-# answered from another network; the 06:00 run that day had read the curve normally.
+# Treasury par curve. Dec 1, 2026: Treasury rebuilt its rates pages and moved the data to static
+# files (listed in /api/rates/manifest.json); every old daily-treasury-rates.csv/{year}/all and
+# pages/xml?data=... address answers 404 to everyone. One CSV per year (newest first in the file,
+# same columns as before), the same rows as an OData/Atom XML (backup), and the month in progress
+# (covers early January, before the new year's file exists). Dec 1, 2026 in both: 3M 4.32, 10Y 5.06.
+TREASURY_RATES_BASE = "https://home.treasury.gov/resource-center/data-chart-center/interest-rates"
+TREASURY_YEAR_CSV_URL = TREASURY_RATES_BASE + "/daily-treasury-rate-archives/par-yield-curve-rates-{year}.csv"
+TREASURY_YEAR_XML_URL = TREASURY_RATES_BASE + "/daily-treasury-rate-archives/par-yield-curve-rates-{year}.xml"
+TREASURY_MONTH_CSV_URL = TREASURY_RATES_BASE + "/current-month/par-yield-curve/csv/current-month.csv"
+# Browser headers, as for Cboe (added the evening of the move, when its 404s looked like a block on
+# GitHub's runners; they were not, but a plain UA is one more thing a CDN can refuse).
 TREASURY_HEADERS = {
     "User-Agent": CBOE_HEADERS["User-Agent"],
     "Accept": "text/csv,application/xml,text/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
-    "Referer": "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/TextView?type=daily_treasury_yield_curve",
 }
-# The same par curve as an OData/Atom XML feed: the backup path for a year whose CSV fails. It
-# answers one month per request (field_tdr_date_value_month=YYYYMM; the whole-year query failed,
-# Dec 1, 2026). Nov 30, 2026 matched the CSV on every maturity read (3M 4.32, 10Y 4.93).
-TREASURY_XML_URL = "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml"
-TREASURY_XML_CONCURRENCY = 4
 NYFED_EFFR_URL = "https://markets.newyorkfed.org/api/rates/unsecured/effr/last/60.json"
 ALPACA_BARS_URL = "https://data.alpaca.markets/v2/stocks/bars"
 ALPACA_SIP_MIN_AGE_MINUTES = 16  # free plan: SIP queries must end >= 15 minutes ago

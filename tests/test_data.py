@@ -308,8 +308,7 @@ def test_krx_candidate_dates_skip_weekends() -> None:
 
 
 @respx.mock
-async def test_treasury_failure_reports_every_key(monkeypatch) -> None:
-    monkeypatch.setattr(data, "HTTP_BACKOFF_SECONDS", (0.0,))
+async def test_treasury_failure_reports_every_key() -> None:
     respx.get(url__startswith="https://home.treasury.gov/").mock(return_value=httpx.Response(404))
     async with httpx.AsyncClient() as client:
         results = await data.fetch_treasury(client)
@@ -324,13 +323,35 @@ async def test_treasury_failure_reports_every_key(monkeypatch) -> None:
 
 
 @respx.mock
-async def test_treasury_one_year_failing_keeps_the_other(monkeypatch) -> None:
-    """Dec 1, 2026: the 2025 file 404'd and took the 2026 file (and the 3M bill) down with it."""
-    monkeypatch.setattr(data, "HTTP_BACKOFF_SECONDS", (0.0,))
+async def test_treasury_reads_the_static_files_moved_on_dec_1() -> None:
+    """Dec 1, 2026: Treasury moved the curve to static files; the old addresses 404 for everyone."""
+    year = data.datetime.now(data.timezone.utc).year
+    paths: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(200, text=TREASURY_CSV)
+
+    respx.get(url__startswith="https://home.treasury.gov/").mock(side_effect=answer)
+    async with httpx.AsyncClient() as client:
+        results = {r.key: r for r in await data.fetch_treasury(client)}
+    assert results["t3m@treasury"].ok and results["t3m@treasury"].series.iloc[-1] == 4.25
+    base = "/resource-center/data-chart-center/interest-rates"
+    assert paths == [
+        f"{base}/daily-treasury-rate-archives/par-yield-curve-rates-{year}.csv",
+        f"{base}/daily-treasury-rate-archives/par-yield-curve-rates-{year - 1}.csv",
+        f"{base}/current-month/par-yield-curve/csv/current-month.csv",
+    ]
+    assert not results["t3m@treasury"].details
+
+
+@respx.mock
+async def test_treasury_one_year_failing_keeps_the_other() -> None:
+    """Dec 1, 2026: one year's 404 used to take the other year (and the 3M bill) down with it."""
     year = data.datetime.now(data.timezone.utc).year
 
     def answer(request: httpx.Request) -> httpx.Response:
-        if f"/{year - 1}/" in request.url.path or "/pages/xml" in request.url.path:  # both paths down
+        if f"-{year - 1}." in request.url.path:  # last year's CSV and XML both missing
             return httpx.Response(404)
         return httpx.Response(200, text=TREASURY_CSV)
 
@@ -374,46 +395,52 @@ def test_treasury_xml_reads_the_same_record_as_the_csv() -> None:
         pd.testing.assert_series_equal(from_xml[key], from_csv[key])
 
 
+@respx.mock
+async def test_treasury_csv_missing_falls_back_to_the_xml_file() -> None:
+    year = data.datetime.now(data.timezone.utc).year
+    xml = _treasury_xml((f"{year}-10-09", 4.25, 4.80, 5.24), (f"{year}-10-08", 4.23, 4.75, 5.22))
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith(f"-{year}.csv"):
+            return httpx.Response(404)
+        if path.endswith(f"-{year}.xml"):
+            return httpx.Response(200, text=xml)
+        if "current-month" in path:
+            return httpx.Response(200, text='Date,"3 Mo","10 Yr"\n')  # month with no sessions yet
+        return httpx.Response(404)
+
+    respx.get(url__startswith="https://home.treasury.gov/").mock(side_effect=answer)
+    async with httpx.AsyncClient() as client:
+        t3m = {r.key: r for r in await data.fetch_treasury(client)}["t3m@treasury"]
+    assert t3m.ok and t3m.source == "treasury" and list(t3m.series.round(2)) == [4.23, 4.25]
+    assert any("XML file" in d for d in t3m.details)
+
+
+@respx.mock
+async def test_treasury_current_month_covers_a_year_file_not_yet_published() -> None:
+    """Early January: the new year's file 404s until Treasury publishes it; the month file has the days."""
+    year = data.datetime.now(data.timezone.utc).year
+    month = f'Date,"3 Mo","10 Yr"\n01/05/{year},4.40,5.10\n'
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if "current-month" in path:
+            return httpx.Response(200, text=month)
+        if f"-{year}." in path:
+            return httpx.Response(404)
+        return httpx.Response(200, text=TREASURY_CSV)
+
+    respx.get(url__startswith="https://home.treasury.gov/").mock(side_effect=answer)
+    async with httpx.AsyncClient() as client:
+        t3m = {r.key: r for r in await data.fetch_treasury(client)}["t3m@treasury"]
+    assert t3m.ok and t3m.series[pd.Timestamp(f"{year}-01-05")] == 4.40
+
+
 def test_treasury_xml_month_with_no_sessions_is_empty_not_an_error() -> None:
     assert data.parse_treasury_xml(_treasury_xml()).empty
     with pytest.raises(data.DataError):
         data.parse_treasury_xml("<html>Not Found</html>")
-
-
-@respx.mock
-async def test_treasury_csv_down_falls_back_to_xml(monkeypatch) -> None:
-    monkeypatch.setattr(data, "HTTP_BACKOFF_SECONDS", (0.0,))
-    now = data.datetime.now(data.timezone.utc)
-    months: list[str] = []
-
-    def answer(request: httpx.Request) -> httpx.Response:
-        if "/pages/xml" not in request.url.path:
-            return httpx.Response(404)
-        ym = request.url.params["field_tdr_date_value_month"]
-        months.append(ym)
-        return httpx.Response(200, text=_treasury_xml((f"{ym[:4]}-{ym[4:]}-15", 4.3, 4.7, 4.9)))
-
-    respx.get(url__startswith="https://home.treasury.gov/").mock(side_effect=answer)
-    async with httpx.AsyncClient() as client:
-        results = {r.key: r for r in await data.fetch_treasury(client)}
-    t3m = results["t3m@treasury"]
-    assert t3m.ok and t3m.source == "treasury"  # same record, so still official
-    assert len(t3m.series) == 12 + now.month  # every month of last year and this year so far
-    assert len(months) == 12 + now.month and f"{now.year}{now.month + 1:02d}" not in months
-    assert any("XML feed" in d for d in t3m.details)
-
-
-@respx.mock
-async def test_treasury_refusing_everything_stops_early(monkeypatch) -> None:
-    """Dec 1, 2026 evening: every request 404'd. A refused run must not fire ~80 requests."""
-    monkeypatch.setattr(data, "HTTP_BACKOFF_SECONDS", (0.0,))
-    route = respx.get(url__startswith="https://home.treasury.gov/").mock(return_value=httpx.Response(404))
-    async with httpx.AsyncClient() as client:
-        results = await data.fetch_treasury(client)
-    assert not any(r.ok for r in results)
-    # this year's CSV and its newest XML month, each with its retries; nothing for last year
-    assert len(route.calls) == 2 * data.HTTP_ATTEMPTS
-    assert "not requested" in results[0].error
 
 
 @respx.mock
@@ -425,46 +452,6 @@ async def test_treasury_requests_carry_browser_headers() -> None:
     async with httpx.AsyncClient(headers={"User-Agent": "regime-engine/0.3"}) as client:
         await data.fetch_treasury(client)
     assert route.calls and all("Chrome/" in c.request.headers["User-Agent"] for c in route.calls)
-
-
-@respx.mock
-async def test_treasury_xml_year_with_a_missing_month_fails_whole(monkeypatch) -> None:
-    """A dropped month would read as a bond-market holiday downstream, so the year fails instead."""
-    monkeypatch.setattr(data, "HTTP_BACKOFF_SECONDS", (0.0,))
-    year = data.datetime.now(data.timezone.utc).year
-
-    def answer(request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if "/pages/xml" in path:
-            ym = request.url.params["field_tdr_date_value_month"]
-            if ym == f"{year - 1}06":
-                return httpx.Response(500)
-            return httpx.Response(200, text=_treasury_xml((f"{ym[:4]}-{ym[4:]}-15", 4.3, 4.7, 4.9)))
-        if f"/{year - 1}/" in path:
-            return httpx.Response(404)
-        return httpx.Response(200, text=TREASURY_CSV)
-
-    respx.get(url__startswith="https://home.treasury.gov/").mock(side_effect=answer)
-    async with httpx.AsyncClient() as client:
-        t3m = {r.key: r for r in await data.fetch_treasury(client)}["t3m@treasury"]
-    assert t3m.ok and len(t3m.series) == 3  # this year's CSV only; no partial 2025
-    assert any(f"{year - 1} unavailable" in d for d in t3m.details)
-
-
-@respx.mock
-async def test_treasury_transient_404_is_retried(monkeypatch) -> None:
-    monkeypatch.setattr(data, "HTTP_BACKOFF_SECONDS", (0.0,))
-    calls: list[str] = []
-
-    def answer(request: httpx.Request) -> httpx.Response:
-        calls.append(request.url.path)
-        return httpx.Response(404) if calls.count(request.url.path) == 1 else httpx.Response(200, text=TREASURY_CSV)
-
-    respx.get(url__startswith="https://home.treasury.gov/").mock(side_effect=answer)
-    async with httpx.AsyncClient() as client:
-        results = await data.fetch_treasury(client)
-    assert all(r.ok for r in results if r.key in ("t3m@treasury", "y10@treasury"))
-    assert not any(r.details for r in results)
 
 
 def test_unfinished_us_session_bar_is_dropped() -> None:

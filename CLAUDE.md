@@ -18,7 +18,7 @@ records a day later.
 | Input | Record (newest wins) | Confirming check | Veto-only check |
 |---|---|---|---|
 | 10Y | Cboe TNX (history, else the daily CSV, + delayed quote; close final 15:00 ET) | Yahoo ^TNX ±0.02 | Treasury par 10Y ±0.10 |
-| 3M bill | U.S. Treasury par 3M (posts in the evening; per-year CSV, else the same record from Treasury's XML feed month by month) | — | Cboe IRX → bond-equivalent ±0.15 |
+| 3M bill | U.S. Treasury par 3M (posts in the evening; per-year static CSV, else the same rows as XML, plus the current-month CSV) | — | Cboe IRX → bond-equivalent ±0.15 |
 | VIX | Cboe VIX (close final 16:15 ET) | Yahoo ^VIX ±1% | — |
 | EFFR | NY Fed (checked against its own target range) | — | — |
 | SOXX, IGV | Alpaca consolidated tape (SIP) | Yahoo ±0.3% | — |
@@ -66,19 +66,18 @@ UA. Cboe requests now carry browser headers (`CBOE_HEADERS`: Chrome UA, Referer/
 A call input whose official value is a finished US session behind its confirming copy now makes the
 run DEGRADED ("A session behind: ...") so Pheme alerts; that day the page said OK on stale numbers.
 
-Treasury (Dec 1, 2026): the 16:40 run lost the whole par curve (3M, 2Y, 6M, 1Y, the 10Y veto)
-because the 2025 CSV answered 404 once and the years were all-or-nothing. Each year now stands on
-its own: the CSV, else the XML feed (`TREASURY_XML_URL`, one request per month, the same values —
-Nov 30 matched on every maturity read). An XML year needs every month or it fails whole, since a
-missing month would read downstream as a bond-market holiday. 404s from Treasury are retried. The
-3M bill has no other record (Cboe IRX is a different basis; Claude fill needs a Yahoo copy, which
-the 3M has none of), so these two paths are its only redundancy.
-Later that evening every home.treasury.gov request from GitHub's runners answered 404 (both years,
-CSV and XML, browser headers too) while the same URLs answered from other networks; the 06:00 run
-had read the curve. Treasury publishes this curve nowhere else. Years are read newest first, the XML
-asks for the newest month before the rest, and when a year's CSV and XML are both refused (403/404)
-the older year is not requested: a refused run makes 6 requests, not ~80. If the refusal persists,
-the fix is fetching Treasury from another network, not another source.
+Treasury (Dec 1, 2026): Treasury rebuilt its rates pages and moved the par curve to static files
+(listed in `https://home.treasury.gov/api/rates/manifest.json`). Every old address
+(`daily-treasury-rates.csv/{year}/all`, `pages/xml?data=...`) answers an HTML 404 to everyone. The
+16:40 run that day lost the whole curve (3M, 2Y, 6M, 1Y, the 10Y veto), and so did the next three
+runs; that evening the 404s were misread as a block on GitHub's runners (browser headers, a request
+cap) because the old URLs still answered elsewhere from a cache. Now: `par-yield-curve-rates-{year}.csv`
+per year (same columns, newest first), else `.xml` (same OData rows), plus
+`current-month/par-yield-curve/csv/current-month.csv` (covers early January, when the new year's file
+404s until published). Each year stands on its own: before the move one failed year discarded the
+other. A 404 on these files is real, so it is not retried. The 3M bill has no other record (Cboe IRX
+is a different basis; Claude fill needs a Yahoo copy, which the 3M has none of). If the files move
+again, read the manifest first.
 
 ## Last resort: Claude web search (`app/claude_fill.py`)
 Runs only when an input's record is MISSING/UNCONFIRMED or a session behind, AND Yahoo has a

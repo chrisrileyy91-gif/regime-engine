@@ -56,10 +56,10 @@ from app.config import (
     SPLIT_LOOKAHEAD_DAYS,
     SPLIT_LOOKBACK_DAYS,
     TALLY_TICKERS,
-    TREASURY_CSV_URL,
     TREASURY_HEADERS,
-    TREASURY_XML_CONCURRENCY,
-    TREASURY_XML_URL,
+    TREASURY_MONTH_CSV_URL,
+    TREASURY_YEAR_CSV_URL,
+    TREASURY_YEAR_XML_URL,
     US_SESSION_DONE_NY,
     USER_AGENT,
     YAHOO_HOSTS,
@@ -68,7 +68,6 @@ from app.config import (
 
 NY = ZoneInfo("America/New_York")
 RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
-TREASURY_RETRY_STATUS = RETRY_STATUS | {404}  # home.treasury.gov 404s transiently (Dec 1, 2026)
 KrxCache = dict[str, dict[str, float | None]]  # input -> {YYYYMMDD: close or None (no session)}
 
 
@@ -141,15 +140,13 @@ def bill_bond_equivalent(discount_pct: float, days: int = 91) -> float:
     return 100.0 * 365.0 * d / (360.0 - days * d)
 
 
-async def get_with_retry(
-    client: httpx.AsyncClient, url: str, *, retry_status: frozenset[int] | set[int] = RETRY_STATUS, **kwargs: Any
-) -> httpx.Response:
-    """GET with retries on 429/5xx/transport errors (or `retry_status`). Raises the last error."""
+async def get_with_retry(client: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Response:
+    """GET with retries on 429/5xx/transport errors. Raises the last error."""
     last_exc: Exception | None = None
     for attempt in range(HTTP_ATTEMPTS):
         try:
             response = await client.get(url, **kwargs)
-            if response.status_code not in retry_status:
+            if response.status_code not in RETRY_STATUS:
                 response.raise_for_status()
                 return response
             last_exc = httpx.HTTPStatusError(
@@ -266,9 +263,9 @@ TREASURY_XML_FIELDS = {
 
 
 def parse_treasury_xml(text: str) -> pd.DataFrame:
-    """One month of Treasury's XML feed as a frame shaped like the CSV ("Date" as MM/DD/YYYY).
+    """Treasury's par-curve XML (OData/Atom) as a frame shaped like the CSV ("Date" as MM/DD/YYYY).
 
-    A month with no sessions yet (the 1st, before the evening post) is an empty frame, not an error.
+    A file with no sessions yet is an empty frame, not an error.
     """
     try:
         root = ET.fromstring(text)
@@ -412,78 +409,47 @@ async def fetch_yahoo(client: httpx.AsyncClient, key: str, symbol: str) -> Fetch
     return FetchResult(key, symbol, "yahoo", None, "; ".join(errors))
 
 
-def _refused(exc: BaseException) -> bool:
-    """403/404 after retries: the host turning us away, not a passing fault."""
-    return isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (403, 404)
+def _treasury_csv_frame(text: str) -> pd.DataFrame:
+    frame = pd.read_csv(io.StringIO(text)) if text.strip() else pd.DataFrame()
+    if not frame.empty and not {"Date", "3 Mo", "10 Yr"} <= set(frame.columns):  # an error page served as 200
+        raise DataError(f"CSV has no par-curve columns ({list(frame.columns)[:3]})")
+    return frame
 
 
-async def _treasury_year_xml(client: httpx.AsyncClient, year: int, now: datetime) -> pd.DataFrame:
-    """A whole year from the XML feed, month by month. Every month must answer or the year fails:
-    a missing month would read downstream as a bond-market holiday (no 2Y move), not a gap.
-
-    The newest month goes first, alone: if it fails, the other months are not requested.
-    """
-    last_month = now.month if year == now.year else 12
-    semaphore = asyncio.Semaphore(TREASURY_XML_CONCURRENCY)
-
-    async def month(m: int) -> pd.DataFrame:
-        params = {"data": "daily_treasury_yield_curve", "field_tdr_date_value_month": f"{year}{m:02d}"}
-        async with semaphore:
-            response = await get_with_retry(
-                client, TREASURY_XML_URL, params=params, headers=TREASURY_HEADERS, retry_status=TREASURY_RETRY_STATUS
-            )
-        return parse_treasury_xml(response.text)
-
-    newest = await month(last_month)
-    rest = await asyncio.gather(*(month(m) for m in range(1, last_month)))
-    return pd.concat([*rest, newest], ignore_index=True)
+async def _treasury_get(client: httpx.AsyncClient, url: str) -> str:
+    return (await get_with_retry(client, url, headers=TREASURY_HEADERS)).text
 
 
 async def fetch_treasury(client: httpx.AsyncClient) -> list[FetchResult]:
-    """Treasury par curve, one calendar year at a time (newest first), each year on its own: the
-    CSV, else the same record from the XML feed.
+    """Treasury par curve: each year's file on its own (CSV, else the same rows as XML), plus the
+    month in progress. Rows are de-duplicated by date in `_clean`.
 
-    Dec 1, 2026 (16:40): the 2025 CSV answered 404 and, because the years were all-or-nothing, the
-    2026 file was thrown away with it: the 3M bill, whose only record is Treasury, went unavailable
-    along with the 2Y/6M/1Y. Now a failed CSV year falls back to the XML feed; a year neither path
-    serves is noted and the others still count (verify.py's stale-date check catches a run left with
-    only an old year). Treasury's 404s are retried like a 5xx.
-    The same evening every request from GitHub's runners answered 404 (a refusal, not a fault). When
-    a year's CSV and XML are both refused, the remaining years are not requested: a refused run makes
-    a handful of requests instead of ~80, which would only prolong a rate-based block.
+    Dec 1, 2026: Treasury moved this data to static files and the old addresses answered 404 to
+    everyone. Before that, one failed year threw the other away too (the years were all-or-nothing),
+    so the 3M bill, whose only record is Treasury, went unavailable with the 2Y/6M/1Y. Now a year
+    neither path serves is noted and the rest still count (verify.py's stale-date check catches a
+    run left with only an old year). A 404 on a static file is real (e.g. early January, before the
+    new year's file exists), so it is not retried; the current-month file covers that gap.
     """
     now = datetime.now(timezone.utc)
     frames: list[pd.DataFrame] = []
     details: list[str] = []
     failed: list[str] = []
-    refused = False
     for y in range(now.year, now.year - HISTORY_YEARS, -1):
-        if refused:
-            failed.append(f"{y}: not requested (Treasury refused every request this run)")
-            continue
-        params = {"type": "daily_treasury_yield_curve", "field_tdr_date_value": str(y), "_format": "csv"}
         try:
-            response = await get_with_retry(
-                client,
-                TREASURY_CSV_URL.format(year=y),
-                params=params,
-                headers=TREASURY_HEADERS,
-                retry_status=TREASURY_RETRY_STATUS,
-            )
-            if response.text.strip():
-                frame = pd.read_csv(io.StringIO(response.text))
-                if not {"Date", "3 Mo", "10 Yr"} <= set(frame.columns):  # an error page served as 200
-                    raise DataError(f"CSV has no par-curve columns ({list(frame.columns)[:3]})")
-                frames.append(frame)
+            frames.append(_treasury_csv_frame(await _treasury_get(client, TREASURY_YEAR_CSV_URL.format(year=y))))
             continue
         except Exception as exc:
-            csv_exc: Exception = exc
+            csv_error = _error(exc)
         try:
-            frames.append(await _treasury_year_xml(client, y, now))
-            details.append(f"{y} from Treasury's XML feed (CSV: {_error(csv_exc)})")
+            frames.append(parse_treasury_xml(await _treasury_get(client, TREASURY_YEAR_XML_URL.format(year=y))))
+            details.append(f"{y} from Treasury's XML file (CSV: {csv_error})")
         except Exception as xml_exc:
-            failed.append(f"{y}: CSV: {_error(csv_exc)}; XML: {_error(xml_exc)}")
-            refused = _refused(csv_exc) and _refused(xml_exc)
+            failed.append(f"{y}: CSV: {csv_error}; XML: {_error(xml_exc)}")
+    try:
+        frames.append(_treasury_csv_frame(await _treasury_get(client, TREASURY_MONTH_CSV_URL)))
+    except Exception as exc:  # the year files normally hold the same days; the month file only adds reach
+        details.append(f"current-month file unavailable ({_error(exc)})")
     try:
         parsed = parse_treasury_frames(frames)
     except Exception as exc:

@@ -404,6 +404,17 @@ async def test_treasury_csv_down_falls_back_to_xml(monkeypatch) -> None:
 
 
 @respx.mock
+async def test_treasury_requests_carry_browser_headers() -> None:
+    """Dec 1, 2026: Treasury answered 404 to every request from GitHub's runners with our UA."""
+    route = respx.get(url__startswith="https://home.treasury.gov/").mock(
+        return_value=httpx.Response(200, text=TREASURY_CSV)
+    )
+    async with httpx.AsyncClient(headers={"User-Agent": "regime-engine/0.3"}) as client:
+        await data.fetch_treasury(client)
+    assert route.calls and all("Chrome/" in c.request.headers["User-Agent"] for c in route.calls)
+
+
+@respx.mock
 async def test_treasury_xml_year_with_a_missing_month_fails_whole(monkeypatch) -> None:
     """A dropped month would read as a bond-market holiday downstream, so the year fails instead."""
     monkeypatch.setattr(data, "HTTP_BACKOFF_SECONDS", (0.0,))

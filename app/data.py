@@ -57,6 +57,7 @@ from app.config import (
     SPLIT_LOOKBACK_DAYS,
     TALLY_TICKERS,
     TREASURY_CSV_URL,
+    TREASURY_HEADERS,
     TREASURY_XML_CONCURRENCY,
     TREASURY_XML_URL,
     US_SESSION_DONE_NY,
@@ -420,7 +421,9 @@ async def _treasury_year_xml(client: httpx.AsyncClient, year: int, now: datetime
     async def month(m: int) -> pd.DataFrame:
         params = {"data": "daily_treasury_yield_curve", "field_tdr_date_value_month": f"{year}{m:02d}"}
         async with semaphore:
-            response = await get_with_retry(client, TREASURY_XML_URL, params=params, retry_status=TREASURY_RETRY_STATUS)
+            response = await get_with_retry(
+                client, TREASURY_XML_URL, params=params, headers=TREASURY_HEADERS, retry_status=TREASURY_RETRY_STATUS
+            )
         return parse_treasury_xml(response.text)
 
     frames = await asyncio.gather(*(month(m) for m in range(1, last_month + 1)))
@@ -446,7 +449,11 @@ async def fetch_treasury(client: httpx.AsyncClient) -> list[FetchResult]:
         params = {"type": "daily_treasury_yield_curve", "field_tdr_date_value": str(y), "_format": "csv"}
         try:
             response = await get_with_retry(
-                client, TREASURY_CSV_URL.format(year=y), params=params, retry_status=TREASURY_RETRY_STATUS
+                client,
+                TREASURY_CSV_URL.format(year=y),
+                params=params,
+                headers=TREASURY_HEADERS,
+                retry_status=TREASURY_RETRY_STATUS,
             )
             if response.text.strip():
                 frame = pd.read_csv(io.StringIO(response.text))

@@ -105,6 +105,15 @@ CBOE_HEADERS = {
 TREASURY_CSV_URL = (
     "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/{year}/all"
 )
+# Browser headers for Treasury, as for Cboe. Dec 1, 2026: from 16:40 every home.treasury.gov request
+# from GitHub's runners (both years, CSV and XML) answered 404 with our UA, while the same URLs
+# answered from another network; the 06:00 run that day had read the curve normally.
+TREASURY_HEADERS = {
+    "User-Agent": CBOE_HEADERS["User-Agent"],
+    "Accept": "text/csv,application/xml,text/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/TextView?type=daily_treasury_yield_curve",
+}
 # The same par curve as an OData/Atom XML feed: the backup path for a year whose CSV fails. It
 # answers one month per request (field_tdr_date_value_month=YYYYMM; the whole-year query failed,
 # Dec 1, 2026). Nov 30, 2026 matched the CSV on every maturity read (3M 4.32, 10Y 4.93).

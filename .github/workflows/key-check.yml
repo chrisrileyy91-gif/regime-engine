@@ -1,0 +1,20 @@
+# Temporary: runs only on this branch. Lists models (no tokens used); prints a status code only.
+name: Key check
+on:
+  push:
+    branches: [claude/key-check]
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          [ -n "$KEY" ] || { echo "ANTHROPIC_API_KEY is empty"; exit 1; }
+          code=$(printf 'header = "x-api-key: %s"\n' "$KEY" | curl -s -o /dev/null -w '%{http_code}' -K - -H 'anthropic-version: 2023-06-01' https://api.anthropic.com/v1/models)
+          echo "Anthropic answered $code"
+          # One-way fingerprint of the retired key, to be sure this is the new one.
+          if [ "$(printf %s "$KEY" | sha256sum | cut -d' ' -f1)" = "9b8a8eef45047ecea7b3422f066d3c72236955a0be94bef06c93462db5df2ac9" ]; then echo "This is still the OLD key"; exit 1; fi
+          echo "Not the old key"
+          [ "$code" = 200 ]

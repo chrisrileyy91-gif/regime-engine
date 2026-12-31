@@ -135,7 +135,19 @@ async def _fill(
 
 def load_news_cache(state: Path) -> NewsCache:
     data = _read_json(state / NEWS_CACHE_FILE)
-    return data if isinstance(data, dict) else {}
+    return data if isinstance(data, dict) else _news_from_snapshot(state)
+
+
+def _news_from_snapshot(state: Path) -> NewsCache:
+    """Labels carried by the previous regime.json, for when the cache file itself was lost.
+
+    Without this a lost cache re-labels every tally day, which costs calls and can change labels
+    that are meant to be read once.
+    """
+    previous = _read_json(state / "regime.json")
+    tally = previous.get("tally") if isinstance(previous, dict) else None
+    days = (tally.get("days") if isinstance(tally, dict) else None) or []
+    return {str(d["date"]): d["news"] for d in days if d.get("date") and (d.get("news") or {}).get("category")}
 
 
 def save_news_cache(state: Path, cache: NewsCache) -> None:

@@ -64,6 +64,12 @@ jobs:
             # The release exists, so a failed download must stop the run rather than
             # publish over the stored history with an empty one.
             assets=$(gh release view "$RELEASE" --json assets -q '.assets[].name')
+            # A lost history must be put back by hand (state-backup artifact of an earlier run), not
+            # restarted from empty. The caches rebuild themselves, so they may be missing.
+            if grep -qx regime.json <<< "$assets" && ! grep -qx history.json <<< "$assets"; then
+              echo "::error::history.json is missing from the '$RELEASE' release; restore it from a state-backup artifact."
+              exit 1
+            fi
             for f in regime.json history.json krx_cache.json claude_usage.json sec_cache.json claude_fills.json news_cache.json pheme_state.json; do
               if grep -qx "$f" <<< "$assets"; then
                 gh release download "$RELEASE" --pattern "$f" --dir state --clobber
@@ -86,21 +92,30 @@ jobs:
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
         run: python -m app.snapshot --state state --site site
 
+      - name: Back up state (in case the release save fails)
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: state-backup-${{ github.run_attempt }}
+          path: state
+          retention-days: 14
+
       - name: Save snapshot, history, caches and Claude spend ledger
+        id: save
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "$RELEASE" state/regime.json state/history.json state/krx_cache.json \
+          .github/scripts/save_state.sh state/history.json state/regime.json state/krx_cache.json \
             state/claude_usage.json state/sec_cache.json state/claude_fills.json \
-            state/news_cache.json --clobber
+            state/news_cache.json
 
-      - name: Alert Pheme if the read is degraded, stale or missing (or clean again after that)
+      - name: Alert Pheme if the read is degraded, stale, missing or not saved (or clean again after that)
         if: always()
         env:
           DISCORD_PHEME_WEBHOOK: ${{ secrets.DISCORD_PHEME_WEBHOOK }}
           RUN_CONTEXT: ${{ github.workflow }}
         run: |
-          if [ "${{ steps.engine.outcome }}" = "success" ]; then
+          if [ "${{ steps.engine.outcome }}" = "success" ] && [ "${{ steps.save.outcome }}" = "success" ]; then
             python -m app.alert site/regime.json state/pheme_state.json
           else
             python -m app.alert /nonexistent.json state/pheme_state.json
@@ -112,7 +127,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if [ -f state/pheme_state.json ]; then
-            gh release upload "$RELEASE" state/pheme_state.json --clobber
+            .github/scripts/save_state.sh state/pheme_state.json
           fi
 
       - name: Run summary

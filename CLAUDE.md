@@ -119,7 +119,12 @@ cached; quarters; phases; catalysts) → `service.py` (payload) → `snapshot.py
   `claude_usage.json`, `sec_cache.json` (filings, refreshed at most every 20h), `claude_fills.json`,
   `news_cache.json`, `pheme_state.json`.
   Never in
-  git. A failed download of an existing asset must stop the run.
+  git. A failed download of an existing asset must stop the run, and so must a missing
+  `history.json` when `regime.json` is there.
+- Saving (Dec 31, 2026): `gh release upload --clobber` deletes before it uploads, so one GitHub 500
+  failed the 06:00 publish and lost `news_cache.json` and `claude_fills.json`. Saves go through
+  `.github/scripts/save_state.sh` (one file at a time, 5 tries), after a `state-backup` artifact
+  (14 days). A lost news cache is rebuilt from the labels in `regime.json`. A failed save alerts Pheme.
 - Secrets: `APCA_API_KEY_ID`, `APCA_API_SECRET_KEY`, `ANTHROPIC_API_KEY`, `DISCORD_PHEME_WEBHOOK`,
   `SEC_USER_AGENT` ("regime-engine <contact email>"; SEC refuses anonymous clients); optional
   `EODHD_API_KEY`, `KRX_API_KEY`. Never put a personal email in the repo (it is public). EODHD takes its key in the URL, so every error string passes through

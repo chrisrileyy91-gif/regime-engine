@@ -2,7 +2,8 @@
 
     python -m app.alert site/regime.json [state/pheme_state.json]
 
-Posts when data quality is DEGRADED or STALE, or when the run produced no regime.json at all.
+Posts when data quality is DEGRADED or STALE, or when the run produced no regime.json
+or could not save it (the workflow then passes a missing path).
 Posts one "back to clean" line on the first OK read after any of those (Dec 2, 2026: the channel's
 last word on the Treasury outage stayed "DEGRADED" after the fix, because a clean read was silent).
 Otherwise silent. The last status Pheme reported lives in pheme_state.json on the snapshots release;
@@ -54,7 +55,7 @@ def recovery_message(payload: dict[str, Any], run_context: str, was: str, since:
 
 def build_message(payload: dict[str, Any] | None, run_context: str) -> str | None:
     if payload is None:
-        return f"Regime publish FAILED ({run_context}): no read was produced. The page still shows the last good read."
+        return f"Regime publish FAILED ({run_context}): no new read went out. The page still shows the last good read."
     quality = payload.get("data_quality") or {}
     status = quality.get("status", "OK")
     if status == "OK":
